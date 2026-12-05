@@ -320,7 +320,13 @@ def resolve(playlist: dict, cache_path: str, jobs: int, floor: int) -> None:
 
 def find_ffmpeg() -> str | None:
     local = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ffmpeg", "ffmpeg.exe")
-    return shutil.which("ffmpeg") or (local if os.path.exists(local) else None)
+    if found := shutil.which("ffmpeg") or (local if os.path.exists(local) else None):
+        return found
+    # A shell opened before `winget install` still has the old PATH: look where winget unpacks it.
+    import glob
+    packages = os.path.join(os.environ.get("LOCALAPPDATA", ""), "Microsoft", "WinGet", "Packages")
+    hits = glob.glob(os.path.join(packages, "*FFmpeg*", "*", "bin", "ffmpeg.exe"))
+    return max(hits, key=os.path.getmtime) if hits else None
 
 
 def js_runtimes() -> dict:
