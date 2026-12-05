@@ -29,12 +29,14 @@ UA = (
 HEADERS = {"User-Agent": UA, "Accept-Language": "en-US,en;q=0.9"}
 
 # Alternate cuts YouTube loves to surface when you did not ask for them.
-NOISE = ("live", "cover", "reaction", "lyrics", "sped up", "slowed", "8d", "nightcore")
+# Penalised only when the Spotify title does not ask for them.
+NOISE = ("live", "cover", "reaction", "lyrics", "sped up", "slowed", "8d", "nightcore", "remix",
+         "bass boosted", "reverb", "extended", "instrumental", "karaoke", "piano")
 
 # Illegal on FAT32/exFAT, i.e. on most phone storage.
 ILLEGAL = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 
-CACHE = ".search-cache.json"
+CACHE = ".search-cache-v2.json"  # v2: YouTube Music songs joined the candidates
 EMBED_CAP = 100  # the embed page hands back at most this many tracks, whatever the playlist
 _print_lock = threading.Lock()
 
@@ -170,7 +172,8 @@ def fetch_playlist(url_or_id: str) -> dict:
 def tokens(s: str) -> set:
     s = unicodedata.normalize("NFKD", (s or "").lower())
     s = "".join(c for c in s if not unicodedata.combining(c))
-    return set(re.sub(r"[^a-z0-9\s]", " ", s).split())
+    # \w, not a-z: a Cyrillic or Japanese title must still have words to compare.
+    return set(re.sub(r"[^\w\s]|_", " ", s).split())
 
 
 def to_seconds(txt: str | None) -> int | None:
@@ -185,7 +188,70 @@ def to_seconds(txt: str | None) -> int | None:
     return total
 
 
+YTM_SONGS = "EgWKAQIIAWoMEAMQBBAJEA4QChAF"  # the "Songs" filter of YouTube Music search
+
+
+def search_music(query: str) -> list:
+    """YouTube Music's song catalogue: official audio, the real artist, no age gate on the query."""
+    body = {
+        "context": {"client": {"clientName": "WEB_REMIX", "clientVersion": "1.20241127.01.00",
+                               "hl": "en", "gl": "US"}},
+        "query": query,
+        "params": YTM_SONGS,
+    }
+    req = urllib.request.Request(
+        "https://music.youtube.com/youtubei/v1/search?prettyPrint=false",
+        data=json.dumps(body).encode(),
+        headers={**HEADERS, "Content-Type": "application/json",
+                 "Origin": "https://music.youtube.com", "Referer": "https://music.youtube.com/"},
+    )
+    data = json.load(urllib.request.urlopen(req, timeout=30))
+
+    def rows(o):
+        if isinstance(o, dict):
+            if "musicResponsiveListItemRenderer" in o:
+                yield o["musicResponsiveListItemRenderer"]
+            for v in o.values():
+                yield from rows(v)
+        elif isinstance(o, list):
+            for v in o:
+                yield from rows(v)
+
+    out = []
+    for r in rows(data):
+        vid = (r.get("playlistItemData") or {}).get("videoId")
+        cols = [
+            "".join(x["text"] for x in c["musicResponsiveListItemFlexColumnRenderer"]["text"].get("runs", []))
+            for c in r.get("flexColumns", [])
+        ]
+        if not vid or len(cols) < 2:
+            continue
+        meta = cols[1].split(" • ")  # "Artist & Artist • Album • 2:23"
+        length = meta[-1] if re.fullmatch(r"[\d:]+", meta[-1].strip()) else None
+        out.append({"id": vid, "title": cols[0], "channel": meta[0], "length": length,
+                    "seconds": to_seconds(length), "song": True})
+    return out
+
+
 def search(query: str) -> list:
+    """Both catalogues: songs first, then videos for edits and remixes that only live on YouTube."""
+    seen, out = set(), []
+    for find, keep in ((search_music, 8), (search_videos, 12)):
+        try:
+            found = find(query)
+        except Exception:
+            if find is search_videos and not out:
+                raise
+            continue
+        for c in found[:keep]:
+            if c["id"] not in seen:
+                seen.add(c["id"])
+                out.append(c)
+    return out
+
+
+def search_videos(query: str) -> list:
+    """YouTube's own results page. A query with a swear word gets an age gate and no results."""
     url = "https://www.youtube.com/results?search_query=" + urllib.parse.quote_plus(query)
     html = (
         urllib.request.urlopen(urllib.request.Request(url, headers=HEADERS), timeout=30)
@@ -237,7 +303,7 @@ def score(cand: dict, title: str, artist: str, want: int | None) -> float:
     else:
         s -= 5
 
-    if cand["channel"].lower().endswith("- topic"):  # auto-generated official channel
+    if cand.get("song") or cand["channel"].lower().endswith("- topic"):  # official catalogue audio
         s += 12
     if wa and wa & cc:
         s += 10
@@ -260,7 +326,7 @@ def candidates(track: dict, note) -> list:
     for i, q in enumerate(queries):
         note(f"searching {i + 1}/{len(queries)}")
         try:
-            if found := search(q)[:12]:
+            if found := search(q):
                 return found
         except Exception as exc:
             note(str(exc).split("\n")[0][:30])
@@ -286,17 +352,24 @@ def resolve(playlist: dict, cache_path: str, jobs: int, floor: int) -> None:
         view.start(task)
         if key not in cache:
             found = candidates(t, lambda msg: view.update(task, note=plain(msg)))
-            with lock:
-                cache[key] = found
-                # Written after every track so an interrupted run keeps its searches.
-                json.dump(cache, open(cache_path, "w", encoding="utf-8"), ensure_ascii=False)
+            if found:  # an empty answer is usually throttling: let the next run search again
+                with lock:
+                    cache[key] = found
+                    # Written after every track so an interrupted run keeps its searches.
+                    json.dump(cache, open(cache_path, "w", encoding="utf-8"), ensure_ascii=False)
         else:
+            found = cache[key]
             view.update(task, note="cached")
 
-        ranked = sorted(cache[key], key=lambda c: score(c, t["title"], t["artist"], t["seconds"]), reverse=True)
+        ranked = sorted(found, key=lambda c: score(c, t["title"], t["artist"], t["seconds"]), reverse=True)
         best = ranked[0] if ranked else None
         t["url"] = f"https://www.youtube.com/watch?v={best['id']}" if best else None
         t["confidence"] = round(score(best, t["title"], t["artist"], t["seconds"])) if best else 0
+        # Other good-enough uploads, tried in turn if the best one is age-gated or refused.
+        t["alts"] = [
+            f"https://www.youtube.com/watch?v={c['id']}" for c in ranked[1:]
+            if score(c, t["title"], t["artist"], t["seconds"]) >= floor
+        ][:3]
         # A match below the bar keeps its row; completed == total is what stops its spinner.
         weak = t["confidence"] < floor
         view.done(
@@ -334,6 +407,15 @@ def js_runtimes() -> dict:
     return {name: {} for name in ("deno", "node", "bun") if shutil.which(name)}
 
 
+class Silent:
+    """A yt-dlp logger that prints nothing: failures come back as exceptions anyway."""
+
+    def debug(self, msg: str) -> None:
+        pass
+
+    info = warning = error = debug
+
+
 def download_one(track: dict, dest: str, total: int, quality: int, cookies: str | None,
                  view, task) -> str | None:
     import yt_dlp
@@ -341,7 +423,15 @@ def download_one(track: dict, dest: str, total: int, quality: int, cookies: str 
     label = fit(f"{track['artist']} - {track['title']}")
     stem = "%02d - %s - %s" % (track["i"], safe(track["artist"], 40), safe(track["title"]))
     target = os.path.join(dest, stem + ".mp3")
+    if not os.path.exists(target):
+        # Already fetched by an earlier run under another number (the kept set changed):
+        # renumber it instead of downloading it again.
+        rest = stem.split(" - ", 1)[1] + ".mp3"
+        old = next((f for f in os.listdir(dest) if re.fullmatch(r"\d+ - " + re.escape(rest), f)), None)
+        if old:
+            os.replace(os.path.join(dest, old), target)
     if os.path.exists(target):
+        tag(target, track, total)  # the track number may have moved
         view.done(task)
         return target
 
@@ -366,20 +456,43 @@ def download_one(track: dict, dest: str, total: int, quality: int, cookies: str 
         "quiet": True,
         "no_warnings": True,
         "noprogress": True,  # yt-dlp's own bar would fight ours for the same lines
+        "continuedl": False,  # a .part left by a failed upload must not be resumed from another
+        "logger": Silent(),  # its ERROR lines would tear the live view; the summary reports them
     }
     if ff := find_ffmpeg():
         opts["ffmpeg_location"] = ff
-    if cookies:
-        opts["cookiesfrombrowser"] = (cookies,)
 
-    try:
-        with yt_dlp.YoutubeDL(opts) as ydl:
-            ydl.download([track["url"]])
-    except Exception as exc:
-        msg = str(exc).split("\n")[0]
-        if "confirm your age" in msg:
-            msg = "age-restricted, retry with --cookies firefox"
-        # Keep the track name on the row - the reason goes in the summary below the list.
+    def attempt(url: str, with_cookies: bool) -> str | None:
+        """Download one upload; the error message on failure, None on success."""
+        try:
+            # Cookies only where needed: signed in, YouTube serves clients whose formats
+            # yt-dlp cannot read without its yt-dlp-ejs solver ("format is not available").
+            extra = {"cookiesfrombrowser": (cookies,)} if with_cookies else {}
+            with yt_dlp.YoutubeDL({**opts, **extra}) as ydl:
+                ydl.download([url])
+            return None
+        except Exception as exc:
+            view.update(task, total=None, completed=0)
+            return str(exc).split("\n")[0].removeprefix("ERROR: ")
+
+    def gated(m: str | None) -> bool:
+        return bool(m) and ("confirm your age" in m or "age-restricted" in m)
+
+    # The best match first, then the runner-ups. A 403 (an expired stream URL, mostly) gets
+    # one fresh attempt; an age gate gets one with the browser's cookies, if given.
+    msg = None
+    for url in [track["url"], *track.get("alts", [])]:
+        msg = attempt(url, False)
+        if msg and "403" in msg:
+            msg = attempt(url, False)
+        if gated(msg) and cookies:
+            msg = attempt(url, True)
+        if not msg:
+            break
+    if msg:
+        if gated(msg):
+            msg = ("age-restricted: sign in to YouTube in that browser with an age-verified account"
+                   if cookies else "age-restricted, retry with --cookies firefox")
         # The row stays on screen; total == completed stops its spinner, zero keeps
         # the byte count honest, and the reason goes in the summary below the list.
         track["error"] = msg

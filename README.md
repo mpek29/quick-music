@@ -131,31 +131,49 @@ the single most useful thing for the next step.
 
 ### Matching tracks on YouTube
 
-Searching `"<artist> <title>"` on YouTube returns remixes, sped-up edits, hour-long
-loops and reaction videos alongside the real track. quick-music scores every
-candidate and keeps the best:
+Each track is searched twice: in the **YouTube Music** song catalogue, which
+holds the official audio with its real artist and length, and in plain YouTube
+videos, for the edits and remixes that only exist there. YouTube Music also has
+no age gate on the search itself, which plain YouTube puts in front of any query
+with a swear word.
+
+Those results mix the real track with remixes, sped-up edits, hour-long loops and
+reaction videos. quick-music scores every candidate and keeps the best:
 
 | Signal | Weight |
 |--------|--------|
 | Title words matched | up to +40 |
 | Artist words matched, in the video title or channel name | up to +25 |
 | Duration within 3 s of Spotify's | +35, tapering to a penalty past 25 s |
-| Auto-generated `- Topic` channel (official upload) | +12 |
+| YouTube Music song, or auto-generated `- Topic` channel (official upload) | +12 |
 | Artist name in the channel name | +10 |
-| Unrequested "live", "cover", "nightcore", "sped up"… | −18 each |
+| Unrequested "live", "cover", "remix", "sped up", "bass boosted"… | −18 each |
+
+Words are compared in any script, so a Cyrillic or Japanese title scores like
+any other.
 
 Duration carries the most weight because it is objective: a cover or a remix
 almost never lands within three seconds of the original. Anything scoring below
 `--min-confidence` is reported and skipped rather than silently downloaded wrong.
 
-Results are cached in `.search-cache.json` inside the album folder, so re-running
-`get` costs no extra searches.
+Results are cached in `.search-cache-v2.json` inside the album folder, so re-running
+`get` costs no extra searches. An empty answer is not cached: it is usually
+YouTube throttling, and the next run searches again.
+
+Re-running `get` also finishes an album instead of starting over: a track already
+downloaded is reused, and renumbered if the set of kept tracks has changed.
 
 ### Downloading and tagging
 
 yt-dlp pulls the best audio stream and ffmpeg converts it to MP3 **once**, straight
 to its final filename. Tags are then written in place with mutagen — no second
 re-encode, no quality loss.
+
+When a download fails, the next good-enough upload is tried, up to three. A 403
+(an expired stream URL, mostly) gets one fresh attempt first. An age-restricted
+video gets one attempt with the browser cookies, when `--cookies` is given: they
+are used for nothing else, because signed in, YouTube serves formats yt-dlp cannot
+read without an extra solver ("Requested format is not available").
 
 The tags come from **Spotify**, not from the YouTube video title, so you get
 `Madonna — Hung Up` instead of `Madonna - Hung Up (Official Video) [HD] 4K`.
@@ -195,7 +213,8 @@ readable in a single sitting.
 |---------|---------------|
 | `HTTP Error 403` on every track | No JavaScript runtime. Install Node, Deno or Bun. |
 | `ffmpeg not found` | Install ffmpeg, or drop `ffmpeg.exe` into `ffmpeg/`. |
-| `age-restricted` on some tracks | Re-run with `--cookies firefox` (or `chrome`, `edge`) while logged into YouTube in that browser. |
+| `age-restricted` on some tracks | Re-run with `--cookies firefox` while logged into YouTube in Firefox. On Windows, Chrome and Edge encrypt their cookies in a way yt-dlp can no longer read. |
+| `age-restricted` even with `--cookies` | The browser is not signed in to YouTube, or the Google account is not age-verified (required in the EU). |
 | Tracks skipped for low confidence | The YouTube match looked wrong. Inspect the list it prints, then lower `--min-confidence` if you disagree. |
 | `Phone detected but not authorised` | Unlock the phone and accept the USB debugging prompt. |
 | Album not showing in the music app | Run `push` again — it re-announces every file to the media scanner. |
